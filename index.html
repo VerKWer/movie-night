@@ -8,6 +8,7 @@
   body { margin: 0 auto; max-width: 60rem; padding: 1rem; background: #17131f; color: #eee8f5; font-family: system-ui, sans-serif; }
   h1 { font-family: Georgia, serif; color: #f2c14e; }
   #screen { position: relative; background: #000; }
+  #trackControls { margin-top: 1rem; }
   video { display: block; width: 100%; aspect-ratio: 16 / 9; }
   #subs { position: absolute; left: 0; right: 0; bottom: 12%; text-align: center; white-space: pre-line; font-size: 1.3rem; text-shadow: 0 0 4px #000, 0 0 4px #000; pointer-events: none; }
   #inviteLink { overflow-wrap: anywhere; }
@@ -21,7 +22,6 @@
 </head>
 <body>
 <h1>Movie Night</h1>
-<p id="status" aria-live="polite"></p>
 <p id="invite" hidden>
   Invite link: <span id="inviteLink"></span>
   <button id="copyInvite" type="button" aria-label="Copy to clipboard" title="Copy to clipboard">
@@ -32,18 +32,25 @@
   </button>
 </p>
 <div id="setup" hidden>
-  <label>Video <input type="file" id="file" accept="video/*,.mkv"></label>
-  <label>Subtitle file (.vtt or .srt) <input type="file" id="subFile" accept=".vtt,.srt"></label>
-  <button id="scan" disabled>Find subtitles and audio streams</button>
-  <select id="embedded" hidden></select>
-  <label id="audioLabel" hidden>Audio stream <select id="audioStream"></select></label>
-  <label id="forceAudioLabel" hidden><input type="checkbox" id="forceAudio"> Force audio transcoding</label>
-  <button id="start" disabled>Start movie night</button>
+  <label id="videoFileLabel">Video <input type="file" id="file" accept="video/*,.mkv"></label>
+  <button id="start" disabled>Start movie</button>
 </div>
 <button id="joinButton" hidden>Join movie</button>
-<div id="screen">
-  <video id="video" playsinline></video>
+<div id="screen" hidden>
+  <video id="video" playsinline tabindex="0"></video>
   <div id="subs"></div>
+</div>
+<div id="trackControls" aria-label="Audio and subtitle controls" hidden>
+  <label id="subtitleLabel" hidden>Subtitles <select id="subtitleStream" tabindex="-1"></select></label>
+  <input type="file" id="subFile" accept=".vtt,.srt" hidden>
+  <label id="audioLabel" hidden>Audio stream <select id="audioStream" tabindex="-1"></select></label>
+  <label id="audioTranscodeLabel" hidden>Audio transcoding
+    <select id="audioTranscode" tabindex="-1">
+      <option value="auto" selected>Auto</option>
+      <option value="on">On</option>
+      <option value="off">Off</option>
+    </select>
+  </label>
 </div>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 
@@ -92,8 +99,8 @@ function selectedVideoStream(info) {
   return info.video.find(t => t.isPrimary) || info.video.find(t => t.isDefault) || info.video[0] || null;
 }
 
-function needsAudioTranscode(track, force) {
-  return Boolean(track && (force || !wellSupportedAudioCodecs.has(track.codec)));
+function needsAudioTranscode(track) {
+  return Boolean(track && !wellSupportedAudioCodecs.has(track.codec));
 }
 
 function waitForEvent(target, name, ...errorNames) {
@@ -165,14 +172,14 @@ async function handle(from, msg) {
     send(from, { type: 'description', description: peer.pc.localDescription });
   } else if (msg.type === 'leave') {
     drop(from);
-    if (!isHost) $('status').textContent = 'The host left.';
+    if (!isHost) showToast('The host left.');
   } else if (msg.type === 'description') {
     if (!isHost) {
       const peer = createPeer(from);
       peer.pc.ontrack = e => {
         video.srcObject = e.streams[0];
-        video.play().catch(() => video.controls = true);
-        $('status').textContent = 'Connected.';
+        video.play().catch(() => {});
+        showToast('Connected.');
       };
       peer.pc.ondatachannel = e => e.channel.onmessage = m => $('subs').textContent = m.data;
     }
@@ -189,6 +196,7 @@ async function handle(from, msg) {
 
 if (isHost) {
   $('setup').hidden = false;
+  $('trackControls').hidden = false;
   video.controls = true;
 
   let ffmpeg, videoFile, videoURL, inputPath;
@@ -197,6 +205,13 @@ if (isHost) {
   let MB, mediabunnyPromise;
   const SEEK_WINDOW = 120;
   let playbackConfig = null, activePlayback = null;
+  let movieStarted = false, setupBusy = false;
+  let subtitleTrack = null, subtitleURL = null;
+  let embeddedSubtitles = [], customSubtitles = [], subtitleSelection = '';
+  const embeddedSubtitleCache = new Map();
+  let nextCustomSubtitleId = 0;
+  let restartQueue = Promise.resolve();
+  let failedPlaybackTarget = null, failedPlaybackResume = null;
   let internalSeekTarget = null;
   let seekRunning = false, seekRequested = false, seekTarget = 0, resumeAfterSeek = false;
   let playbackIntent = false, ignoreNextPause = false;
@@ -218,17 +233,38 @@ if (isHost) {
   });
 
   function setSetupBusy(busy) {
-    $('start').disabled = busy || video.readyState < 1;
-    $('scan').disabled = $('file').disabled = $('subFile').disabled = $('embedded').disabled = busy;
-    $('audioStream').disabled = busy || Boolean(mediaInfo && !mediaInfo.audio.length);
-    $('forceAudio').disabled = busy || Boolean(mediaInfo && !mediaInfo.audio.length);
+    setupBusy = busy;
+    const noAudio = Boolean(mediaInfo && !mediaInfo.audio.length);
+    $('start').hidden = $('videoFileLabel').hidden = movieStarted;
+    $('start').disabled = busy || movieStarted || !videoFile || video.readyState < 1;
+    $('file').disabled = busy || movieStarted;
+    $('subtitleStream').disabled = $('subFile').disabled = busy;
+    $('audioStream').disabled = $('audioTranscode').disabled = busy || noAudio;
   }
 
   function restoreFileSource() {
-    video.onloadedmetadata = () => $('start').disabled = $('scan').disabled;
-    video.onerror = () => $('status').textContent = 'This browser cannot play that video.';
+    video.onloadedmetadata = () => setSetupBusy(setupBusy);
+    video.onerror = () => showToast('This browser cannot play that video.');
     video.src = videoURL;
   }
+
+  function focusVideo() {
+    video.focus({ preventScroll: true });
+  }
+
+  function handleSelectorKeydown(event) {
+    const offsets = { ArrowLeft: -5, ArrowRight: 5, ArrowUp: -5, ArrowDown: 5 };
+    const offset = offsets[event.key];
+    if (offset === undefined) return;
+    event.preventDefault();
+    const duration = Number.isFinite(video.duration) ? video.duration : Infinity;
+    video.currentTime = Math.max(0, Math.min(duration, video.currentTime + offset));
+    focusVideo();
+  }
+
+  $('subtitleStream').addEventListener('keydown', handleSelectorKeydown);
+  $('audioStream').addEventListener('keydown', handleSelectorKeydown);
+  $('audioTranscode').addEventListener('keydown', handleSelectorKeydown);
 
   $('file').onchange = () => {
     videoFile = $('file').files[0];
@@ -241,14 +277,19 @@ if (isHost) {
     inspectedSubtitleFile = null;
     videoURL = URL.createObjectURL(videoFile);
     restoreFileSource();
-    $('embedded').hidden = true;
-    $('embedded').replaceChildren();
+    embeddedSubtitles = [];
+    customSubtitles = [];
+    embeddedSubtitleCache.clear();
+    subtitleSelection = '';
+    nextCustomSubtitleId = 0;
+    $('subtitleLabel').hidden = true;
+    $('subtitleStream').replaceChildren();
+    $('subFile').value = '';
     $('audioLabel').hidden = true;
     $('audioStream').replaceChildren();
-    $('forceAudioLabel').hidden = false;
-    $('forceAudio').checked = false;
-    setSetupBusy(false);
-    $('start').disabled = true;
+    $('audioTranscodeLabel').hidden = false;
+    $('audioTranscode').value = 'auto';
+    void inspectStreams();
   };
 
   async function ensureMediabunny() {
@@ -338,13 +379,26 @@ if (isHost) {
     return subtitleInfo;
   }
 
-  function renderStreamSelectors(media, subtitles) {
-    $('embedded').replaceChildren(new Option('No embedded subtitles', ''),
-      ...subtitles.map((t, n) => new Option(
-        `Track ${n + 1}: ${t.language} (${t.codec})`, t.index)));
-    if (subtitles.length) $('embedded').selectedIndex = 1;
-    $('embedded').hidden = false;
+  function renderSubtitleSelector(subtitles = embeddedSubtitles) {
+    embeddedSubtitles = subtitles;
+    const select = $('subtitleStream');
+    select.replaceChildren(
+      new Option('None', ''),
+      new Option('Custom file', 'custom'),
+      ...customSubtitles.map(entry => new Option(
+        `Custom: ${entry.file.name}`, `custom:${entry.id}`)),
+      ...embeddedSubtitles.map((t, n) => new Option(
+        `Embedded ${n + 1}: ${t.language} (${t.codec})`, `embedded:${t.index}`)));
+    if (!Array.from(select.children).some(option => option.value === subtitleSelection))
+      subtitleSelection = '';
+    select.value = subtitleSelection;
+    $('subtitleLabel').hidden = false;
+  }
 
+  function renderStreamSelectors(media, subtitles) {
+    renderSubtitleSelector(subtitles);
+    const hadAudioSelector = !$('audioLabel').hidden;
+    const previousAudio = $('audioStream').value;
     $('audioStream').replaceChildren(new Option('Default audio stream', ''),
       ...media.audio.map((t, n) => {
         const language = t.name ? `${t.name}, ${t.language}` : t.language;
@@ -352,43 +406,116 @@ if (isHost) {
       }));
     if (!media.audio.length)
       $('audioStream').replaceChildren(new Option('No audio streams found', ''));
+    if (hadAudioSelector && (previousAudio === '' || media.audio.some(t => t.id === previousAudio)))
+      $('audioStream').value = previousAudio;
+    else if (movieStarted && playbackConfig)
+      $('audioStream').value = playbackConfig.selectedId;
     $('audioLabel').hidden = false;
   }
 
-  $('scan').onclick = async () => {
+  async function inspectStreams() {
     setSetupBusy(true);
-    $('status').textContent = 'Looking for subtitle and audio streams...';
+    showToast('Looking for subtitle and audio streams...');
     try {
       const media = await inspectMedia();
       const subtitles = await inspectSubtitles();
       renderStreamSelectors(media, subtitles);
-      $('status').textContent = `Found ${subtitles.length} text subtitle track(s) and ${media.audio.length} audio stream(s).`;
-    } catch (e) {
-      console.error(e);
-      $('status').textContent = 'Could not inspect streams. Check the console and the library folders.';
+      showToast(`Found ${subtitles.length} text subtitle track(s) and ${media.audio.length} audio stream(s).`);
+    } catch (error) {
+      console.error(error);
+      showToast('Could not inspect streams. Check the console and the library folders.');
+    } finally {
+      setSetupBusy(false);
     }
-    setSetupBusy(false);
+  }
+
+  async function customSubtitleAsVtt(entry) {
+    if (entry.vtt !== undefined) return entry.vtt;
+    const bytes = await entry.file.arrayBuffer();
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+    catch { text = new TextDecoder('windows-1252').decode(bytes); }
+    entry.vtt = entry.file.name.toLowerCase().endsWith('.srt')
+      ? 'WEBVTT\n\n' + text.replace(/\r/g, '').replace(/(\d\d:\d\d:\d\d),(\d{3})/g, '$1.$2')
+      : text;
+    return entry.vtt;
+  }
+
+  async function subtitlesAsVtt() {
+    if (subtitleSelection.startsWith('custom:')) {
+      const id = subtitleSelection.slice('custom:'.length);
+      const entry = customSubtitles.find(candidate => String(candidate.id) === id);
+      return { vtt: entry ? await customSubtitleAsVtt(entry) : null, extracted: false };
+    }
+    if (!subtitleSelection.startsWith('embedded:')) return { vtt: null, extracted: false };
+    const index = subtitleSelection.slice('embedded:'.length);
+    if (embeddedSubtitleCache.has(index))
+      return { vtt: embeddedSubtitleCache.get(index), extracted: false };
+    await inspectSubtitles();
+    showToast('Extracting subtitles. Large files take a while...');
+    try {
+      if (await ffmpeg.exec(['-i', inputPath, '-map', `0:${index}`, '-y', 'out.vtt']) !== 0)
+        throw new Error('Extraction failed');
+      const vtt = await ffmpeg.readFile('out.vtt', 'utf8');
+      embeddedSubtitleCache.set(index, vtt);
+      return { vtt, extracted: true };
+    } finally {
+      // A later embedded-subtitle selection can load FFmpeg again on demand.
+      ffmpeg?.terminate();
+      ffmpeg = null;
+    }
+  }
+
+  async function applySubtitleSelection() {
+    if (!movieStarted) return;
+    setSetupBusy(true);
+    try {
+      const { vtt, extracted } = await subtitlesAsVtt();
+      addSubtitleTrack(vtt);
+      if (extracted) showToast('Subtitles applied.');
+    } catch (error) {
+      console.error(error);
+      showToast('Could not change subtitles. Check the console and try again.');
+    } finally {
+      setSetupBusy(false);
+    }
+  }
+
+  $('subtitleStream').onchange = () => {
+    focusVideo();
+    const value = $('subtitleStream').value;
+    if (value === 'custom') {
+      // Keep the current selection if the file picker is cancelled.
+      $('subtitleStream').value = subtitleSelection;
+      $('subFile').value = '';
+      $('subFile').click();
+      return;
+    }
+    subtitleSelection = value;
+    void applySubtitleSelection();
   };
 
-  // A chosen file wins over an embedded track
-  async function subtitlesAsVtt() {
+  $('subFile').onchange = () => {
+    focusVideo();
     const file = $('subFile').files[0];
-    if (file) {
-      const bytes = await file.arrayBuffer();
-      let text;
-      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-      catch { text = new TextDecoder('windows-1252').decode(bytes); }
-      if (!file.name.toLowerCase().endsWith('.srt')) return text;
-      return 'WEBVTT\n\n' + text.replace(/\r/g, '').replace(/(\d\d:\d\d:\d\d),(\d{3})/g, '$1.$2');
+    $('subFile').value = '';
+    if (!file) return;
+    // The picker does not expose full paths, so use the visible filename as
+    // the entry identity. Reselecting it reloads the file instead of duplicating it.
+    const existingIndex = customSubtitles.findIndex(entry => entry.file.name === file.name);
+    let entry;
+    if (existingIndex === -1) {
+      entry = { id: ++nextCustomSubtitleId, file };
+    } else {
+      entry = customSubtitles.splice(existingIndex, 1)[0];
+      entry.file = file;
+      entry.vtt = undefined;
     }
-    const index = $('embedded').value;
-    if (!index) return null;
-    await inspectSubtitles();
-    $('status').textContent = 'Extracting subtitles. Large files take a while...';
-    if (await ffmpeg.exec(['-i', inputPath, '-map', `0:${index}`, '-y', 'out.vtt']) !== 0)
-      throw new Error('Extraction failed');
-    return ffmpeg.readFile('out.vtt', 'utf8');
-  }
+    customSubtitles.unshift(entry);
+    subtitleSelection = `custom:${entry.id}`;
+    renderSubtitleSelector();
+    void applySubtitleSelection();
+  };
 
   async function chooseVideoCodec(info, forceTranscode = false) {
     if (info.codec !== 'unknown' && info.parameter &&
@@ -404,25 +531,30 @@ if (isHost) {
     throw new Error('No supported video encoder is available for progressive playback');
   }
 
-  async function createProgressiveStream(info, audio, selectedId, force,
+  function getAudioConversion(audio, selectedId, transcodeMode) {
+    if (!audio?.track) return { options: null, needsAacEncoder: false };
+    const mustTranscode = transcodeMode === 'on' ||
+      (transcodeMode === 'auto' && (Boolean(selectedId) || needsAudioTranscode(audio)));
+    const canCopy = audio.parameter &&
+      MediaSource.isTypeSupported(`audio/mp4; codecs="${audio.parameter}"`);
+    if (transcodeMode !== 'off' && (mustTranscode || !canCopy)) {
+      return {
+        options: { codec: 'aac', quality: new MB.Quality(192000), numberOfChannels: 2,
+          sampleRate: 48000, forceTranscode: true },
+        needsAacEncoder: true
+      };
+    }
+    return { options: { codec: audio.codec }, needsAacEncoder: false };
+  }
+
+  async function createProgressiveStream(info, audio, selectedId, transcodeMode,
       startAt = 0, targetAt = startAt, forceVideoTranscode = false) {
     const videoInfo = selectedVideoStream(info);
     if (!videoInfo) throw new Error('A video track is required');
     const videoTrack = videoInfo.track, audioTrack = audio?.track;
     const videoCodec = await chooseVideoCodec(videoInfo, forceVideoTranscode);
-    let audioOptions = null, needsAacEncoder = false;
-    if (audioTrack) {
-      const mustTranscode = Boolean(selectedId) || needsAudioTranscode(audio, force);
-      const canCopy = audio.parameter &&
-        MediaSource.isTypeSupported(`audio/mp4; codecs="${audio.parameter}"`);
-      if (mustTranscode || !canCopy) {
-        audioOptions = { codec: 'aac', quality: new MB.Quality(192000), numberOfChannels: 2,
-          sampleRate: 48000, forceTranscode: true };
-        needsAacEncoder = true;
-      } else {
-        audioOptions = { codec: audio.codec };
-      }
-    }
+    const { options: audioOptions, needsAacEncoder } =
+      getAudioConversion(audio, selectedId, transcodeMode);
     if (needsAacEncoder && (!MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"') ||
         !await MB.canEncodeAudio('aac')))
       throw new Error('AAC progressive playback is not supported by this browser');
@@ -628,20 +760,34 @@ if (isHost) {
     }
   }
 
-  function activatePlayback(result) {
+  function activatePlayback(result, notifyReady = false) {
     result.seekAnchor = result.targetAt;
     activePlayback = result;
     stream = result.stream;
+    const markReady = () => {
+      video.removeEventListener('canplay', markReady);
+      video.removeEventListener('playing', markReady);
+      result.markReady = null;
+      // Conversion can continue in the background after the initial buffer is ready.
+      if (activePlayback !== result || result.ready) return;
+      result.ready = true;
+      if (notifyReady) showToast('Stream ready');
+    };
+    result.markReady = markReady;
+    if (video.readyState >= 3) markReady();
+    else {
+      video.addEventListener('canplay', markReady);
+      video.addEventListener('playing', markReady);
+    }
     result.done.then(() => {
       if (activePlayback !== result) return;
       if (result.mediaSource.readyState === 'open') result.mediaSource.endOfStream();
-      $('status').textContent = '';
-      showToast('Stream ready');
+      markReady();
     }).catch(error => {
       if (activePlayback !== result) return;
       console.error(error);
       video.pause();
-      $('status').textContent = 'Streaming failed. Check the console and reload to try again.';
+      showToast('Streaming failed. Check the console and reload to try again.');
     });
     return result;
   }
@@ -649,6 +795,11 @@ if (isHost) {
   async function retirePlayback(session) {
     if (!session) return;
     if (activePlayback === session) activePlayback = null;
+    if (session.markReady) {
+      video.removeEventListener('canplay', session.markReady);
+      video.removeEventListener('playing', session.markReady);
+      session.markReady = null;
+    }
     await session.cancel();
     await session.done.catch(() => {});
   }
@@ -712,30 +863,37 @@ if (isHost) {
     video.pause();
   }
 
-  async function restartPlayback(target, resume) {
+  function enqueueRestart(operation) {
+    const result = restartQueue.then(operation, operation);
+    restartQueue = result.catch(() => {});
+    return result;
+  }
+
+  async function restartPlayback(target, resume, config = playbackConfig, applyingSettings = false) {
     const previous = activePlayback;
+    const action = applyingSettings ? 'Audio change' : 'Seek';
     activePlayback = null;
     // Set this before loading the replacement source so the browser can preserve
     // the intent even when an explicit play() would lose user activation.
     video.autoplay = resume;
     pauseForRestart();
-    $('status').textContent = 'Seeking. Restarting conversion nearby...';
+    if (applyingSettings)
+      showToast('Applying audio settings. Restarting conversion nearby...');
     try {
       if (previous) await retirePlayback(previous);
-      const config = playbackConfig;
-      if (!config) throw new Error('No movie is configured for seeking');
+      if (!config) throw new Error('No movie is configured for playback');
       const { startAt, forceVideoTranscode } = await findRestartPoint(target, config.info);
       const result = await createProgressiveStream(config.info, config.audio,
-        config.selectedId, config.force, startAt, target, forceVideoTranscode);
-      $('status').textContent = 'Stream is being prepared in the background. Press play when ready.';
+        config.selectedId, config.transcodeMode, startAt, target, forceVideoTranscode);
+      playbackConfig = config;
+      // Reserve the background-preparation toast for initial startup, not restarts.
       activatePlayback(result);
       await replacePeerTracks(result.stream);
       if (resume && video.paused) {
         try { await video.play(); }
         catch {
           if (activePlayback === result) {
-            $('status').textContent = 'Seek ready. Press play to continue.';
-            showToast('Press play to continue');
+            showToast('Playback is ready. Press play to continue.');
           }
         }
       } else if (!resume && !video.paused) {
@@ -743,12 +901,74 @@ if (isHost) {
       }
     } catch (error) {
       console.error(error);
-      $('status').textContent = 'Seek failed. Check the console and reload to try again.';
-      showToast('Seek failed');
+      failedPlaybackTarget = target;
+      failedPlaybackResume = resume;
+      showToast(`${action} failed. Check the console and reload to try again.`);
+      return false;
     } finally {
-      if (previous) disposePlayback(previous, stream);
+      if (previous) disposePlayback(previous, activePlayback?.stream);
+    }
+    failedPlaybackTarget = null;
+    failedPlaybackResume = null;
+    return true;
+  }
+
+  async function applyAudioSettings() {
+    if (!movieStarted || !playbackConfig) return;
+    const previous = playbackConfig;
+    const selectedId = $('audioStream').value;
+    const transcodeMode = $('audioTranscode').value;
+    const streamChanged = selectedId !== previous.selectedId;
+    const modeChanged = transcodeMode !== previous.transcodeMode;
+    const hasActivePlayback = Boolean(activePlayback);
+    if (hasActivePlayback && !streamChanged && !modeChanged) return;
+    const next = {
+      info: previous.info,
+      audio: selectedAudioStream(previous.info, selectedId),
+      selectedId, transcodeMode
+    };
+    if (hasActivePlayback && !streamChanged && modeChanged) {
+      const before = getAudioConversion(previous.audio, previous.selectedId, previous.transcodeMode);
+      const after = getAudioConversion(next.audio, selectedId, transcodeMode);
+      // The mode label can change without changing the actual conversion.
+      // Keep the new label for future seeks, but leave the active conversion alone.
+      if (before.needsAacEncoder === after.needsAacEncoder &&
+          before.options?.codec === after.options?.codec) {
+        playbackConfig = next;
+        return;
+      }
+    }
+    setSetupBusy(true);
+    try {
+      // Serialize with seeks and use the latest position when this operation runs.
+      // A failed source replacement resets currentTime, so recovery uses the
+      // target and play/pause intent saved by the failed restart.
+      const applied = await enqueueRestart(() => {
+        const target = hasActivePlayback
+          ? video.currentTime
+          : (failedPlaybackTarget ?? video.currentTime);
+        const resume = hasActivePlayback
+          ? playbackIntent
+          : (failedPlaybackResume ?? playbackIntent);
+        return restartPlayback(target, resume, next, true);
+      });
+      if (applied) showToast('Audio settings applied');
+      // Keep the requested controls selected so another choice can retry.
+    } catch (error) {
+      console.error(error);
+      showToast('Could not apply audio settings. Check the console and try again.');
+    } finally {
+      setSetupBusy(false);
     }
   }
+
+  function onAudioSettingsChange() {
+    focusVideo();
+    void applyAudioSettings();
+  }
+
+  $('audioStream').onchange = onAudioSettingsChange;
+  $('audioTranscode').onchange = onAudioSettingsChange;
 
   function isBufferedTime(target) {
     for (let i = 0; i < video.buffered.length; i++) {
@@ -764,7 +984,8 @@ if (isHost) {
       while (seekRequested) {
         seekRequested = false;
         const target = seekTarget;
-        await restartPlayback(target, resumeAfterSeek);
+        const resume = resumeAfterSeek;
+        await enqueueRestart(() => restartPlayback(target, resume));
       }
     } finally {
       seekRunning = false;
@@ -778,7 +999,10 @@ if (isHost) {
     video.autoplay = resumeAfterSeek;
     seekTarget = target;
     seekRequested = true;
-    if (!seekRunning) void runSeekQueue();
+    if (!seekRunning) void runSeekQueue().catch(error => {
+      console.error(error);
+      showToast('Seek failed. Check the console and try again.');
+    });
   }
 
   video.addEventListener('seeking', () => {
@@ -787,7 +1011,7 @@ if (isHost) {
       internalSeekTarget = null;
       if (Math.abs(video.currentTime - expected) < 0.05) return;
     }
-    if (!playbackConfig) return;
+    if (!movieStarted || !playbackConfig) return;
     const target = video.currentTime;
     if (activePlayback) {
       const session = activePlayback;
@@ -811,15 +1035,37 @@ if (isHost) {
     queueSeek(target);
   });
 
+  function broadcastSubtitle() {
+    $('subs').textContent = subtitle;
+    peers.forEach(p => {
+      if (p.channel?.readyState === 'open') p.channel.send(subtitle);
+    });
+  }
+
+  function clearSubtitleTrack() {
+    if (subtitleTrack) {
+      subtitleTrack.track.oncuechange = null;
+      subtitleTrack.remove();
+    }
+    if (subtitleURL) URL.revokeObjectURL(subtitleURL);
+    subtitleTrack = null;
+    subtitleURL = null;
+    subtitle = '';
+    broadcastSubtitle();
+  }
+
   function addSubtitleTrack(vtt) {
+    clearSubtitleTrack();
+    if (!vtt) return;
     const track = document.createElement('track');
-    track.src = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+    subtitleURL = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+    subtitleTrack = track;
+    track.src = subtitleURL;
     video.append(track);
     track.track.mode = 'hidden';
     track.track.oncuechange = () => {
       subtitle = Array.from(track.track.activeCues, c => c.text.replace(/<[^>]*>/g, '')).join('\n');
-      $('subs').textContent = subtitle;
-      peers.forEach(p => p.channel.readyState === 'open' && p.channel.send(subtitle));
+      broadcastSubtitle();
     };
   }
 
@@ -835,28 +1081,33 @@ if (isHost) {
 
   $('start').onclick = async () => {
     setSetupBusy(true);
-    $('status').textContent = 'Preparing movie...';
-    let vtt, media, audio, selectedId;
+    showToast('Preparing movie...');
+    let vtt, media, audio, selectedId, subtitleExtracted = false;
     try {
       media = await inspectMedia();
-      vtt = await subtitlesAsVtt();
+      const subtitles = await inspectSubtitles();
+      renderStreamSelectors(media, subtitles);
+      const subtitle = await subtitlesAsVtt();
+      vtt = subtitle.vtt;
+      subtitleExtracted = subtitle.extracted;
       selectedId = $('audioStream').value;
       audio = selectedAudioStream(media, selectedId);
     } catch (e) {
       console.error(e);
-      $('status').textContent = 'Could not prepare the movie. Check the console and try again.';
+      showToast('Could not prepare the movie. Check the console and try again.');
       setSetupBusy(false);
       return;
     }
-    ffmpeg?.terminate();   // subtitle extraction is finished; frees its memory
+    // Later embedded-subtitle selections load FFmpeg again on demand.
+    ffmpeg?.terminate();
     ffmpeg = null;
 
     try {
-      const force = $('forceAudio').checked;
-      playbackConfig = { info: media, audio, selectedId, force };
-      const result = await createProgressiveStream(media, audio, selectedId, force);
-      $('status').textContent = 'Stream is being prepared in the background. Press play when ready.';
-      activatePlayback(result);
+      const transcodeMode = $('audioTranscode').value;
+      playbackConfig = { info: media, audio, selectedId, transcodeMode };
+      const result = await createProgressiveStream(media, audio, selectedId, transcodeMode);
+      showToast('Stream is being prepared in the background. Press play when ready.');
+      activatePlayback(result, true);
     } catch (e) {
       console.error(e);
       playbackConfig = null;
@@ -865,21 +1116,32 @@ if (isHost) {
       mediaInput = null;
       inspectedMediaFile = null;
       restoreFileSource();
-      $('status').textContent = 'Could not initialize the stream. Check the console and try again.';
+      showToast('Could not initialize the stream. Check the console and try again.');
       setSetupBusy(false);
       return;
     }
-    if (vtt) addSubtitleTrack(vtt);
+    addSubtitleTrack(vtt);
+    if (subtitleExtracted) showToast('Subtitles applied.');
+    movieStarted = true;
+    $('screen').hidden = false;
     $('inviteLink').textContent = `${location.origin}/?room=${room}`;
     $('invite').hidden = false;
-    $('setup').hidden = true;   // reload the page to change the movie
+    // Keep stream controls available; only changing the movie requires a reload.
+    setSetupBusy(false);
     connect();
   };
 } else {
+  video.controls = true;
+  // Pause events are not cancelable, so immediately resume instead. This
+  // preserves the usual mute and fullscreen controls without allowing pause.
+  video.addEventListener('pause', () => {
+    if (video.srcObject && !video.ended) video.play().catch(() => {});
+  });
   $('joinButton').hidden = false;
   $('joinButton').onclick = () => {
     $('joinButton').hidden = true;
-    $('status').textContent = 'Waiting for the host...';
+    $('screen').hidden = false;
+    showToast('Waiting for the host...');
     connect();
   };
 }

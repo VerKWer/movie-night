@@ -67,7 +67,7 @@
               app=$out/share/movie-night
               mkdir -p $app/ffmpeg $app/mediabunny
               cp -r classes index.html $app/
-              cp -r mediabunny/licenses $app/mediabunny/
+              cp -r licenses $app/
               tar -xzf ${ffmpeg} -C $app/ffmpeg --strip-components=3 \
                 package/dist/umd/ffmpeg.js package/dist/umd/814.ffmpeg.js
               tar -xzf ${core} -C $app/ffmpeg --strip-components=3 \
@@ -83,6 +83,10 @@
                 package/dist/bundles/mediabunny-truehd.min.js
               tar -xzf ${aacEncoder} -C $app/mediabunny --strip-components=3 \
                 package/dist/bundles/mediabunny-aac-encoder.min.js
+              mv $app/mediabunny/mediabunny-ac3.min.js $app/mediabunny/mediabunny-ac3.js
+              mv $app/mediabunny/mediabunny-dts.min.js $app/mediabunny/mediabunny-dts.js
+              mv $app/mediabunny/mediabunny-truehd.min.js $app/mediabunny/mediabunny-truehd.js
+              mv $app/mediabunny/mediabunny-aac-encoder.min.js $app/mediabunny/mediabunny-aac-encoder.js
               makeWrapper ${pkgs.jdk25_headless}/bin/java $out/bin/movie-night \
                 --chdir $app --add-flags "-cp $app/classes MovieNight"
             '';
