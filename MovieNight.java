@@ -13,6 +13,7 @@ void main(String[] args) throws IOException {
     server.createContext("/events", this::events);
     server.createContext("/send", this::send);
     server.createContext("/ffmpeg/", this::library);
+    server.createContext("/mediabunny/", this::library);
     server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
     server.start();
     IO.println("Open http://localhost:" + port);
@@ -38,12 +39,17 @@ void page(HttpExchange ex) throws IOException {
     }
 }
 
-// Serves the ffmpeg.wasm files from the ffmpeg folder
+// Serves the vendored browser libraries from their respective folders
 void library(HttpExchange ex) throws IOException {
     try (ex) {
-        var name = ex.getRequestURI().getPath().substring("/ffmpeg/".length());
-        var allowed = List.of("ffmpeg.js", "814.ffmpeg.js", "ffmpeg-core.js", "ffmpeg-core.wasm");
-        var file = Path.of("ffmpeg", name);
+        var path = ex.getRequestURI().getPath();
+        var folder = path.startsWith("/mediabunny/") ? "mediabunny" : "ffmpeg";
+        var name = path.substring(folder.length() + 2);
+        var allowed = folder.equals("mediabunny")
+            ? List.of("mediabunny.js", "mediabunny-ac3.js", "mediabunny-dts.js",
+                "mediabunny-truehd.js", "mediabunny-aac-encoder.js")
+            : List.of("ffmpeg.js", "814.ffmpeg.js", "ffmpeg-core.js", "ffmpeg-core.wasm");
+        var file = Path.of(folder, name);
         if (!allowed.contains(name) || !Files.exists(file)) {
             ex.sendResponseHeaders(404, -1);
             return;

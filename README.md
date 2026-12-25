@@ -1,14 +1,14 @@
 # Movie Night
 
-Watch a video together. The host plays a local file and streams it to participants over WebRTC. The server only serves the web page and passes connection messages.
+Watch a video together. The host plays a local file and streams it to participants over WebRTC. The server only serves the web page and browser libraries, and passes connection messages.
 
 This is a prototype, not ready for public use.
 
 ## Requirements
 
 - Java 25 on the server
-- Chrome or Edge for the host; a current browser with WebRTC for participants
-- Node.js and npm, only if you need to fetch the `ffmpeg` files
+- Current Chrome or Edge for the host (WebCodecs, Media Source Extensions and WebRTC); a current browser with WebRTC for participants
+- Node.js and npm, only if you need to fetch the browser library files
 
 ## Build
 
@@ -16,14 +16,24 @@ There is no build step and no Java dependency. The project layout is:
 
     MovieNight.java
     index.html
-    ffmpeg/        ffmpeg.js, 814.ffmpeg.js, ffmpeg-core.js, ffmpeg-core.wasm
+    ffmpeg/        ffmpeg.js, 814.ffmpeg.js, ffmpeg-core.js, ffmpeg-core.wasm (subtitles)
+    mediabunny/    browser bundles for media inspection and progressive audio/video
 
-If the `ffmpeg` folder is missing:
+If the library folders are missing:
 
-    npm install @ffmpeg/ffmpeg@0.12.15 @ffmpeg/core@0.12.10
-    mkdir ffmpeg
+    npm install @ffmpeg/ffmpeg@0.12.15 @ffmpeg/core@0.12.10 \
+      mediabunny@1.66.8 @mediabunny/ac3@1.66.8 @mediabunny/dts@1.66.8 \
+      @mediabunny/truehd@1.66.8 @mediabunny/aac-encoder@1.66.8
+    mkdir -p ffmpeg mediabunny
     cp node_modules/@ffmpeg/ffmpeg/dist/umd/*.js ffmpeg/
     cp node_modules/@ffmpeg/core/dist/umd/ffmpeg-core.* ffmpeg/
+    cp node_modules/mediabunny/dist/bundles/mediabunny.min.cjs mediabunny/mediabunny.js
+    cp node_modules/@mediabunny/ac3/dist/bundles/mediabunny-ac3.min.js mediabunny/
+    cp node_modules/@mediabunny/dts/dist/bundles/mediabunny-dts.min.js mediabunny/
+    cp node_modules/@mediabunny/truehd/dist/bundles/mediabunny-truehd.min.js mediabunny/
+    cp node_modules/@mediabunny/aac-encoder/dist/bundles/mediabunny-aac-encoder.min.js mediabunny/
+
+The codec workers are embedded in the Mediabunny browser bundles. If you add a Content Security Policy, allow the required blob workers and WebAssembly.
 
 ## Run
 
@@ -69,7 +79,7 @@ To pick a port with `nix run`, put it after `--`:
 
 The service port stays closed to the outside unless you set `services.movie-night.openFirewall = true`.
 
-## Updating ffmpeg.wasm
+## Updating media libraries
 
 1. Look up the latest versions and their hashes (without npm, first run `nix shell nixpkgs#nodejs`):
 
@@ -83,7 +93,16 @@ The service port stays closed to the outside unless you set `services.movie-nigh
        npm pack @ffmpeg/ffmpeg
        tar -tzf ffmpeg-ffmpeg-*.tgz | grep dist/umd
 
-5. Run `nix build`, then test subtitle extraction and audio transcoding in the browser.
+5. For Mediabunny, look up each package's version and `dist.integrity`, then update `mediaVersion` and the hashes in `flake.nix`:
+
+       npm view mediabunny version dist.integrity
+       npm view @mediabunny/ac3 version dist.integrity
+       npm view @mediabunny/dts version dist.integrity
+       npm view @mediabunny/truehd version dist.integrity
+       npm view @mediabunny/aac-encoder version dist.integrity
+
+6. Update the versions and bundle filenames under Build, in `flake.nix`, and in the `allowed` list in `MovieNight.java`.
+7. Run `nix build`, then test subtitle extraction and progressive audio/video in the browser.
 
 ## Deploy
 
@@ -97,6 +116,7 @@ The service port stays closed to the outside unless you set `services.movie-nigh
    If you use nginx, turn off `proxy_buffering` for `/events`.
 3. Block direct access to the server port with a firewall.
 4. Set up a TURN server (such as coturn) and add it to `config` in `index.html`. Without it, some participants cannot connect. TURN traffic uses your bandwidth.
+5. If you add a Content Security Policy, permit the Mediabunny blob workers and WebAssembly, or host the optional worker files and configure their worker URLs.
 
 Run a single instance: rooms are kept in memory and are lost on restart.
 
@@ -108,7 +128,7 @@ Run a single instance: rooms are kept in memory and are lost on restart.
 2. Optionally choose a `.vtt` or `.srt` file, or click "Find subtitles and audio streams" and pick embedded tracks.
 3. Optionally check "Force audio transcoding" to test the compatibility path or work around a browser codec issue.
 4. Click "Start movie night" and share the invite link.
-5. Control playback with the video controls. Keep the page open.
+5. Control playback with the video controls. Press play once the initial buffer is ready; conversion continues in the background. Keep the page open.
 
 **Participants**
 
@@ -116,22 +136,24 @@ Open the invite link and click "Join movie".
 
 ## How it works
 
-1. The host page captures the playing video with `captureStream()`. When needed, a synchronized external audio track is combined with the video track.
+1. The host page captures the playing video with `captureStream()`. Progressive sources are played through Media Source Extensions before capture.
 2. Each browser receives server messages over Server-Sent Events (`/events`) and sends messages by POST (`/send`).
 3. The host and each participant exchange a WebRTC offer, answer and ICE candidates through these. A public Google STUN server helps them find each other.
 4. Picture and sound go over a WebRTC media connection, and subtitle text over a data channel.
-5. Embedded subtitles are extracted in the host's browser with `ffmpeg.wasm`. Audio codecs other than AAC, MP3, Opus, Vorbis and FLAC are transcoded to stereo AAC and played as a separate, synchronized source. Explicitly selected audio tracks are also externalized so the browser plays the requested track. The video is not uploaded to the server.
+5. Embedded subtitles are extracted in the host's browser with `ffmpeg.wasm`. Mediabunny inspects the audio and video tracks and incrementally writes fragmented MP4 for playback. Compatible tracks are copied where MSE supports them; forced, explicitly selected, or incompatible audio is transcoded to stereo AAC. MSE plays the chunks while conversion continues, preserving audio/video synchronization. The original file is not uploaded to the server.
+6. Seeks inside buffered ranges are immediate. A seek outside them cancels the current conversion and restarts about two minutes before the target, snapped to a nearby keyframe when possible. Sparse keyframes may require transcoding from the exact trim point. Repeated backward seeks inside that two-minute window wait for the active conversion instead of restarting it again. MSE timestamp offsets preserve the original timeline, WebRTC tracks are replaced without dropping participants, and the prior play/pause state is preserved.
 
 ## Limitations
 
 - The host encodes and uploads for each participant, so keep rooms small (about 4).
-- The host's browser must be able to play the video track, even when its original audio is incompatible.
-- Audio transcoding buffers the extracted audio in browser memory, so very large files may exhaust the tab's memory.
+- The host's browser must support MSE and WebCodecs, with a usable video decoder/encoder when a track cannot be copied.
+- MSE keeps a moving buffer with roughly two minutes of pre-roll and pauses conversion when it is full. Complete old fragments are evicted. Seeks outside the retained ranges or beyond the active two-minute restart window restart conversion and wait for it to reach the target.
+- Playback can stall if conversion is slower than playback or is catching up after a seek.
+- Video is copied when possible, but an incompatible video codec may require a full video transcode.
 - Only text subtitles are supported, and everyone sees the same ones.
 - No authentication: anyone with the link can join, and a participant could forge signaling messages as the host.
-- If the movie ends and is restarted, participants may need to reload.
 - To change the movie, the host reloads the page, which creates a new invite link.
 
 ## Legal
 
-Share only content you have the right to share. The FFmpeg core is GPL-licensed; check your obligations before distributing it.
+Share only content you have the right to share. The FFmpeg core is GPL-licensed. Mediabunny is MPL-2.0-licensed, and its codec extensions include LGPL-licensed FFmpeg components; check your obligations before distributing them. License texts are included under `mediabunny/licenses/`.
