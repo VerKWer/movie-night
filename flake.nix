@@ -66,7 +66,7 @@
             installPhase = ''
               app=$out/share/movie-night
               mkdir -p $app/ffmpeg $app/mediabunny
-              cp -r classes index.html $app/
+              cp -r classes host.html guest.html $app/
               cp -r licenses $app/
               tar -xzf ${ffmpeg} -C $app/ffmpeg --strip-components=3 \
                 package/dist/umd/ffmpeg.js package/dist/umd/814.ffmpeg.js

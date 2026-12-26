@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Movie Night — Guest</title>
+<style>
+  body { margin: 0 auto; max-width: 60rem; padding: 1rem; background: #17131f; color: #eee8f5; font-family: system-ui, sans-serif; }
+  h1 { font-family: Georgia, serif; color: #f2c14e; }
+  #screen { position: relative; background: #000; }
+  video { display: block; width: 100%; aspect-ratio: 16 / 9; }
+  #subs { position: absolute; left: 0; right: 0; bottom: 12%; text-align: center; white-space: pre-line; font-size: 1.3rem; text-shadow: 0 0 4px #000, 0 0 4px #000; pointer-events: none; }
+  #toast { position: fixed; top: 1rem; right: 1rem; z-index: 1; width: max-content; max-width: calc(100% - 2rem); padding: .75rem 1rem; border-radius: .25rem; background: #f2c14e; color: #17131f; box-shadow: 0 2px 8px #0008; text-align: center; pointer-events: none; }
+  button { font: inherit; padding: .5rem 1rem; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<h1>Movie Night</h1>
+<button id="joinButton" type="button">Join movie</button>
+<div id="screen" hidden>
+  <video id="video" playsinline tabindex="0"></video>
+  <div id="subs"></div>
+</div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video');
+const room = decodeURIComponent(location.pathname.substring('/join/'.length)).toLowerCase();
+const guestId = (() => {
+  const bytes = crypto.getRandomValues(new Uint8Array(15));   // 120 bits
+  return btoa(String.fromCharCode(...bytes))
+    .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+})();
+let pc;   // The single WebRTC connection to the host.
+const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };  // add TURN here
+let toastTimer;
+
+function showToast(message) {
+  const toast = $('toast');
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.hidden = true, 2000);
+}
+
+// Outgoing messages are chained so that they arrive in order
+let outbox = Promise.resolve();
+function send(msg) {
+  outbox = outbox.then(() => fetch(`/send?room=${room}&from=${guestId}`,
+    { method: 'POST', body: JSON.stringify(msg) })).catch(console.error);
+}
+
+function connect() {
+  const events = new EventSource(`/events?room=${room}&guest=${guestId}`);
+  let inbox = Promise.resolve();   // handle one message at a time
+  events.onmessage = e => {
+    const { msg } = JSON.parse(e.data);
+    inbox = inbox.then(() => handle(msg)).catch(console.error);
+  };
+}
+
+function drop() {
+  pc?.close();
+  pc = null;
+}
+
+function createPeer() {
+  drop();
+  pc = new RTCPeerConnection(config);
+  pc.onicecandidate = e => e.candidate && send({ type: 'ice', candidate: e.candidate });
+  return pc;
+}
+
+async function handle(msg) {
+  if (msg.type === 'leave') {
+    drop();
+    showToast('The host left.');
+  } else if (msg.type === 'description') {
+    const peer = createPeer();
+    peer.ontrack = e => {
+      video.srcObject = e.streams[0];
+      video.play().catch(() => {});
+      showToast('Connected.');
+    };
+    peer.ondatachannel = e => e.channel.onmessage = m => $('subs').textContent = m.data;
+    await peer.setRemoteDescription(msg.description);
+    if (msg.description.type === 'offer') {
+      await peer.setLocalDescription();
+      send({ type: 'description', description: peer.localDescription });
+    }
+  } else if (msg.type === 'ice') {
+    await pc?.addIceCandidate(msg.candidate);
+  }
+}
+
+video.controls = true;
+// Pause events are not cancelable, so immediately resume instead. This
+// preserves the usual mute and fullscreen controls without allowing pause.
+video.addEventListener('pause', () => {
+  if (video.srcObject && !video.ended) video.play().catch(() => {});
+});
+$('joinButton').onclick = () => {
+  $('joinButton').hidden = true;
+  $('screen').hidden = false;
+  showToast('Waiting for the host...');
+  connect();
+};
+</script>
+</body>
+</html>

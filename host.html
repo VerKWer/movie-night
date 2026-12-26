@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Movie Night</title>
+<title>Movie Night — Host</title>
 <style>
   body { margin: 0 auto; max-width: 60rem; padding: 1rem; background: #17131f; color: #eee8f5; font-family: system-ui, sans-serif; }
   h1 { font-family: Georgia, serif; color: #f2c14e; }
@@ -35,7 +35,6 @@
   <label id="videoFileLabel">Video <input type="file" id="file" accept="video/*,.mkv"></label>
   <button id="start" disabled>Start movie</button>
 </div>
-<button id="joinButton" hidden>Join movie</button>
 <div id="screen" hidden>
   <video id="video" playsinline tabindex="0"></video>
   <div id="subs"></div>
@@ -57,11 +56,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const video = $('video');
-const randomId = () => Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join('');
-const params = new URLSearchParams(location.search);
-const isHost = !params.has('room');
-const room = params.get('room') || randomId();
-const me = randomId();
+let room, hostSecret;   // Assigned by the server when a new movie night is started.
 const peers = new Map();   // other id -> { pc, channel }
 const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };  // add TURN here
 let stream, subtitle = '';
@@ -136,12 +131,12 @@ function loadScript(src) {
 // Outgoing messages are chained so that they arrive in order
 let outbox = Promise.resolve();
 function send(to, msg) {
-  outbox = outbox.then(() => fetch(`/send?room=${room}&from=${me}&to=${to}`,
+  outbox = outbox.then(() => fetch(`/send?room=${room}&to=${to}&secret=${hostSecret}`,
     { method: 'POST', body: JSON.stringify(msg) })).catch(console.error);
 }
 
 function connect() {
-  const events = new EventSource(`/events?room=${room}&id=${me}&role=${isHost ? 'host' : 'guest'}`);
+  const events = new EventSource(`/events?room=${room}&secret=${hostSecret}`);
   let inbox = Promise.resolve();   // handle one message at a time
   events.onmessage = e => {
     const { from, msg } = JSON.parse(e.data);
@@ -163,7 +158,7 @@ function createPeer(id) {
 }
 
 async function handle(from, msg) {
-  if (msg.type === 'join' && isHost) {
+  if (msg.type === 'join') {
     const peer = createPeer(from);
     stream.getTracks().forEach(track => peer.pc.addTrack(track, stream));
     peer.channel = peer.pc.createDataChannel('subtitles');
@@ -172,17 +167,7 @@ async function handle(from, msg) {
     send(from, { type: 'description', description: peer.pc.localDescription });
   } else if (msg.type === 'leave') {
     drop(from);
-    if (!isHost) showToast('The host left.');
   } else if (msg.type === 'description') {
-    if (!isHost) {
-      const peer = createPeer(from);
-      peer.pc.ontrack = e => {
-        video.srcObject = e.streams[0];
-        video.play().catch(() => {});
-        showToast('Connected.');
-      };
-      peer.pc.ondatachannel = e => e.channel.onmessage = m => $('subs').textContent = m.data;
-    }
     const pc = peers.get(from).pc;
     await pc.setRemoteDescription(msg.description);
     if (msg.description.type === 'offer') {
@@ -194,7 +179,8 @@ async function handle(from, msg) {
   }
 }
 
-if (isHost) {
+// Scope the host-only movie state separately from the signaling code.
+{
   $('setup').hidden = false;
   $('trackControls').hidden = false;
   video.controls = true;
@@ -1080,6 +1066,7 @@ if (isHost) {
   };
 
   $('start').onclick = async () => {
+    room = hostSecret = null;
     setSetupBusy(true);
     showToast('Preparing movie...');
     let vtt, media, audio, selectedId, subtitleExtracted = false;
@@ -1102,21 +1089,31 @@ if (isHost) {
     ffmpeg?.terminate();
     ffmpeg = null;
 
+    let result;
     try {
       const transcodeMode = $('audioTranscode').value;
       playbackConfig = { info: media, audio, selectedId, transcodeMode };
-      const result = await createProgressiveStream(media, audio, selectedId, transcodeMode);
+      result = await createProgressiveStream(media, audio, selectedId, transcodeMode);
+      const response = await fetch('/room', { method: 'POST' });
+      if (!response.ok) throw new Error(`Could not create a room: ${response.status}`);
+      const credentials = await response.json();
+      room = credentials.room;
+      hostSecret = credentials.secret;
       showToast('Stream is being prepared in the background. Press play when ready.');
       activatePlayback(result, true);
     } catch (e) {
       console.error(e);
+      if (result) {
+        await retirePlayback(result);
+        disposePlayback(result);
+      }
       playbackConfig = null;
       activePlayback = null;
       mediaInput?.dispose();
       mediaInput = null;
       inspectedMediaFile = null;
       restoreFileSource();
-      showToast('Could not initialize the stream. Check the console and try again.');
+      showToast('Could not start the movie. Check the console and try again.');
       setSetupBusy(false);
       return;
     }
@@ -1124,24 +1121,10 @@ if (isHost) {
     if (subtitleExtracted) showToast('Subtitles applied.');
     movieStarted = true;
     $('screen').hidden = false;
-    $('inviteLink').textContent = `${location.origin}/?room=${room}`;
+    $('inviteLink').textContent = `${location.origin}/join/${room}`;
     $('invite').hidden = false;
     // Keep stream controls available; only changing the movie requires a reload.
     setSetupBusy(false);
-    connect();
-  };
-} else {
-  video.controls = true;
-  // Pause events are not cancelable, so immediately resume instead. This
-  // preserves the usual mute and fullscreen controls without allowing pause.
-  video.addEventListener('pause', () => {
-    if (video.srcObject && !video.ended) video.play().catch(() => {});
-  });
-  $('joinButton').hidden = false;
-  $('joinButton').onclick = () => {
-    $('joinButton').hidden = true;
-    $('screen').hidden = false;
-    showToast('Waiting for the host...');
     connect();
   };
 }
