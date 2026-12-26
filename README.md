@@ -6,15 +6,15 @@ This is a prototype, not ready for public use.
 
 ## Requirements
 
-- Java 25 on the server
+- Java 27 on the server
 - Current Chrome or Edge for the host (WebCodecs, Media Source Extensions and WebRTC); a current browser with WebRTC for participants
 - Node.js and npm, only if you need to fetch the browser library files
 
 ## Build
 
-There is no build step and no Java dependency. The project layout is:
+Build the server with `./build.sh`. There are no external Java dependencies. The project layout is:
 
-    MovieNight.java
+    src/dev/kwer/movienight/MovieNight.java
     host.html      host page, served at / and /host.html
     guest.html     guest page, served at /join/<room-ID>
     ffmpeg/        ffmpeg.js, 814.ffmpeg.js, ffmpeg-core.js, ffmpeg-core.wasm (subtitles)
@@ -39,13 +39,22 @@ The codec workers are embedded in the Mediabunny browser bundles. If you add a C
 
 ## Run
 
-From the project folder:
+From the project folder, after building:
 
-    java MovieNight.java
+    ./run.sh
 
-Then open http://localhost:8000 to host a movie night. The server generates a room ID and a private host secret when the host starts a movie. Only the room ID is included in the `/join/<room-ID>` invite link. The default port is 8000. To use another one:
+Then open http://localhost:8000 to host a movie night. The server generates a room ID and a private host secret when the host starts a movie. Only the room ID is included in the `/join/<room-ID>` invite link. The default port is 8000. To use another one, set `MOVIE_NIGHT_PORT` to an integer from 1 to 65535:
 
-    java MovieNight.java --port 9000
+    MOVIE_NIGHT_PORT=9000 ./run.sh
+
+## Limits
+
+- `MOVIE_NIGHT_MAX_ROOM_COUNT` (default `100`) limits the total number of rooms. When the limit is reached, `POST /room` returns 503; cleaning up a room frees a slot.
+- `MOVIE_NIGHT_MAX_GUEST_COUNT` (default `10`) limits the number of guests per room. Additional guests receive 503. Reconnecting with an existing guest ID does not consume an additional slot.
+
+When running directly, set either variable to zero or a negative value to disable that limit. Values must be integers. The NixOS options accept only non-negative values. For example:
+
+    MOVIE_NIGHT_MAX_ROOM_COUNT=50 MOVIE_NIGHT_MAX_GUEST_COUNT=4 ./run.sh
 
 ## Run with Nix
 
@@ -61,13 +70,15 @@ As a NixOS service, add the flake as an input:
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-`follows` avoids downloading a second set of dependencies, and updates then arrive with your system updates. Your nixpkgs release must provide `jdk25_headless`. Remove the line to use the versions locked by this repository instead.
+`follows` avoids downloading a second set of dependencies, and updates then arrive with your system updates. Your nixpkgs release must provide `jdk27_headless`. Remove the line to use the versions locked by this repository instead.
 
 Then add these to your system's modules. Adding the Movie Night module enables the service; there is no `enable` option:
 
     inputs.movie-night.nixosModules.default
     {
       services.movie-night.port = 9000;  # optional, default 8000
+      services.movie-night.maxRoomCount = 50;   # optional, default 100; 0 = unlimited
+      services.movie-night.maxGuestCount = 4;   # optional, default 10; 0 = unlimited
       services.caddy = {
         enable = true;
         virtualHosts."movies.example.com".extraConfig = "reverse_proxy localhost:9000";
@@ -75,9 +86,11 @@ Then add these to your system's modules. Adding the Movie Night module enables t
       networking.firewall.allowedTCPPorts = [ 80 443 ];
     }
 
-To pick a port with `nix run`, put it after `--`:
+The module passes these options through `MOVIE_NIGHT_PORT`, `MOVIE_NIGHT_MAX_ROOM_COUNT`, and `MOVIE_NIGHT_MAX_GUEST_COUNT`.
 
-    nix run git+https://example.com/you/movie-night.git -- --port 9000
+To pick a port with `nix run`, set `MOVIE_NIGHT_PORT`:
+
+    MOVIE_NIGHT_PORT=9000 nix run git+https://example.com/you/movie-night.git
 
 The service port stays closed to the outside unless you set `services.movie-night.openFirewall = true`.
 
@@ -142,14 +155,36 @@ Open the invite link and click "Join movie" to reveal the player and connect. Pa
 1. The host page captures the playing video with `captureStream()`. Progressive sources are played through Media Source Extensions before capture.
 2. Starting a movie calls `POST /room`, which returns a room ID and a private host secret. Room IDs contain 16 random lowercase Base36 symbols (`0–9`, `a–z`), and host secrets contain 20 Base64-URL characters. The server generates both with `ThreadLocalRandom`, not a cryptographically secure random generator (see **Security assumptions**). Join links and signaling room IDs are case-insensitive and normalized to lowercase.
 3. The host opens `/events?room=<room-ID>&secret=<secret>`. Each guest generates its own 120-bit Base64-URL guest ID with the browser's `crypto.getRandomValues()` and opens `/events?room=<room-ID>&guest=<guest-ID>`. The guest ID is an ephemeral bearer credential. Both roles receive server messages over Server-Sent Events and send messages by POST (`/send`).
-4. The host and each participant exchange a WebRTC offer, answer and ICE candidates through these. Host sends authenticate with a `secret=<secret>` query parameter. Guest sends rely only on possession of the guest ID. Guests do not receive the host secret, and the server routes their messages to the room's host. A public Google STUN server helps them find each other.
+4. The host and each participant exchange a WebRTC offer, answer and ICE candidates through these. Session descriptions use the `rtc` message type, with the complete `RTCSessionDescription` JSON object (including its `type` and `sdp` members) as `<data>`; ICE candidates use `ice`. Since the server does not inspect the nested description type, `rtc` is accepted in both directions. Signaling POST bodies use `<type>[|<data>]`, where `<data>` is JSON when present and is opaque to the server. Events sent to the host use `<guest-ID>|<type>[|<data>]`; the server prepends the authenticated guest ID rather than trusting one supplied by the guest. Events sent to guests use `<type>[|<data>]`. Host sends authenticate with a `secret=<secret>` query parameter. Guest sends rely only on possession of the guest ID. Guests do not receive the host secret, and the server routes their messages to the room's host. A public Google STUN server helps them find each other.
 5. Picture and sound go over a WebRTC media connection, and subtitle text over a data channel.
 6. Embedded subtitles are extracted in the host's browser with `ffmpeg.wasm`, either before startup or when selected during playback. Mediabunny inspects the audio and video tracks and incrementally writes fragmented MP4 for playback. In Auto mode, compatible tracks are copied where MSE supports them, while explicitly selected or incompatible audio is transcoded to stereo AAC. On mode always transcodes audio; Off mode attempts to copy it without compatibility-based transcoding. MSE plays the chunks while conversion continues, preserving audio/video synchronization. The original file is not uploaded to the server.
 7. Seeks inside buffered ranges are immediate. A seek outside them cancels the current conversion and restarts about two minutes before the target, snapped to a nearby keyframe when possible. Sparse keyframes may require transcoding from the exact trim point. Repeated backward seeks inside that two-minute window wait for the active conversion instead of restarting it again. MSE timestamp offsets preserve the original timeline, WebRTC tracks are replaced without dropping participants, and the prior play/pause state is preserved. Audio changes use this same restart path at the current position; subtitle changes only replace the text track and its data-channel updates.
 
+### Media flow and the two codec stages
+
+The original movie file is never uploaded to the Java server. There are two separate media pipelines. One uses Mediabunny and **Media Source Extensions (MSE)** to prepare and play the file on the host; the other uses **Web Real-Time Communication (WebRTC)** to carry the captured playback to each guest.
+
+    Local file
+      → Mediabunny inspection and conversion
+      → fragmented media chunks
+      → MSE
+      → host video element
+      → captureStream()
+      → one WebRTC connection per guest
+      → guest video element
+
+1. **Inspect and prepare the local file.** Mediabunny reads the file in the host browser and reports its tracks, codecs, and duration. A container holds the streams, while a codec specifies how their audio or video samples are compressed. The Moving Picture Experts Group (MPEG) defines the MPEG-4 Part 14 (MP4) container format; Matroska (MKV) is another example. The host selects the desired tracks, which Mediabunny either copies or transcodes according to the host browser's capabilities and the selected settings. The result is written incrementally as fragmented MP4 (fMP4).
+2. **Play and capture on the host.** MSE feeds the fMP4 chunks to the host's video element, whose browser pipeline decodes them for display. Conversion continues in the background while the host watches. `captureStream()` taps the playing media and exposes it as tracks that can be added to WebRTC peer connections. The host's playback therefore drives what the guests receive.
+3. **Create and join a room.** `POST /room` returns a room identifier (ID) and a private host secret. The host and guests receive coordination messages through **Server-Sent Events (SSE)** and send them with HyperText Transfer Protocol (HTTP) POST requests. When a guest joins, the server notifies the host and relays subsequent signaling messages. It does not relay the movie itself.
+4. **Negotiate each WebRTC connection.** The host sends an offer and the guest returns an answer. Their **Session Description Protocol (SDP)** describes media directions, codecs, the data channel, and transport and security parameters. **Interactive Connectivity Establishment (ICE)** uses network candidates exchanged by the browsers to find a usable route through **Network Address Translation (NAT)**. **Session Traversal Utilities for NAT (STUN)** helps discover externally visible addresses; a separately configured **Traversal Using Relays around NAT (TURN)** server can relay traffic when direct connectivity fails. `rtc` and ICE messages pass through the Java server, but media does not.
+5. **Play media and subtitles on the guest.** The guest assigns the incoming WebRTC `MediaStream` to its video element. It does not need the original file, Mediabunny, or MSE. Media is encrypted with **Secure Real-time Transport Protocol (SRTP)**, with **Datagram Transport Layer Security (DTLS)** securing the connection. FFmpeg running in **WebAssembly (Wasm)** can extract embedded subtitles on the host as **Web Video Text Tracks (WebVTT or VTT)**; the current subtitle text travels separately over a WebRTC data channel, commonly using **Stream Control Transmission Protocol (SCTP)**.
+6. **Distinguish the two codec stages.** Encoding turns raw frames or samples into compressed media, decoding reverses that operation, and transcoding converts compressed media into another compressed representation. Mediabunny may transcode during the first stage so the host can play the file. After the host browser decodes media for display, `captureStream()` supplies media tracks and the browser may encode the captured frames or samples again for WebRTC. This second encode is possible, not guaranteed, and is not another explicit Mediabunny conversion; the existing fMP4 packets are not simply forwarded.
+
+Guests do not report playback preferences to Mediabunny, and the host's preprocessing is shared by all guests. Guests do, however, report their WebRTC capabilities in SDP answers. The browser stacks use those capabilities automatically during offer/answer negotiation, even though the application passes SDP through without inspecting it. Each guest connection can therefore negotiate independently, and playback can still fail if no mutually supported configuration exists. Seeks and audio-track changes restart host conversion as needed and replace the outgoing WebRTC tracks without requiring guests to process the original file.
+
 ## Limitations
 
-- The host encodes and uploads for each participant, so keep rooms small (about 4).
+- The host encodes and uploads for each participant, so keep rooms small (about 4), regardless of the configured guest limit.
 - The host's browser must support MSE and WebCodecs, with a usable video decoder/encoder when a track cannot be copied.
 - MSE keeps a moving buffer with roughly two minutes of pre-roll and pauses conversion when it is full. Complete old fragments are evicted. Seeks outside the retained ranges or beyond the active two-minute restart window restart conversion and wait for it to reach the target.
 - Playback can stall if conversion is slower than playback or is catching up after a seek or audio change.

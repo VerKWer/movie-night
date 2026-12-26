@@ -47,17 +47,22 @@ function showToast(message) {
 
 // Outgoing messages are chained so that they arrive in order
 let outbox = Promise.resolve();
-function send(msg) {
+function send(type, data) {
+  const message = data === undefined ? type : `${type}|${JSON.stringify(data)}`;
   outbox = outbox.then(() => fetch(`/send?room=${room}&from=${guestId}`,
-    { method: 'POST', body: JSON.stringify(msg) })).catch(console.error);
+    { method: 'POST', body: message })).catch(console.error);
 }
 
 function connect() {
   const events = new EventSource(`/events?room=${room}&guest=${guestId}`);
   let inbox = Promise.resolve();   // handle one message at a time
   events.onmessage = e => {
-    const { msg } = JSON.parse(e.data);
-    inbox = inbox.then(() => handle(msg)).catch(console.error);
+    inbox = inbox.then(() => {
+      const typeEnd = e.data.indexOf('|');
+      const type = typeEnd < 0 ? e.data : e.data.substring(0, typeEnd);
+      const data = typeEnd < 0 ? undefined : JSON.parse(e.data.substring(typeEnd + 1));
+      return handle(type, data, events);
+    }).catch(console.error);
   };
 }
 
@@ -69,15 +74,19 @@ function drop() {
 function createPeer() {
   drop();
   pc = new RTCPeerConnection(config);
-  pc.onicecandidate = e => e.candidate && send({ type: 'ice', candidate: e.candidate });
+  pc.onicecandidate = e => e.candidate && send('ice', e.candidate);
   return pc;
 }
 
-async function handle(msg) {
-  if (msg.type === 'leave') {
+async function handle(type, data, events) {
+  if (type === 'gone') {
+    drop();
+    events.close();
+    showToast('The room has ended.');
+  } else if (type === 'leave') {
     drop();
     showToast('The host left.');
-  } else if (msg.type === 'description') {
+  } else if (type === 'rtc') {
     const peer = createPeer();
     peer.ontrack = e => {
       video.srcObject = e.streams[0];
@@ -85,13 +94,13 @@ async function handle(msg) {
       showToast('Connected.');
     };
     peer.ondatachannel = e => e.channel.onmessage = m => $('subs').textContent = m.data;
-    await peer.setRemoteDescription(msg.description);
-    if (msg.description.type === 'offer') {
+    await peer.setRemoteDescription(data);
+    if (data.type === 'offer') {
       await peer.setLocalDescription();
-      send({ type: 'description', description: peer.localDescription });
+      send('rtc', peer.localDescription);
     }
-  } else if (msg.type === 'ice') {
-    await pc?.addIceCandidate(msg.candidate);
+  } else if (type === 'ice') {
+    await pc?.addIceCandidate(data);
   }
 }
 

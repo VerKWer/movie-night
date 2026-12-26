@@ -130,17 +130,24 @@ function loadScript(src) {
 
 // Outgoing messages are chained so that they arrive in order
 let outbox = Promise.resolve();
-function send(to, msg) {
+function send(to, type, data) {
+  const message = data === undefined ? type : `${type}|${JSON.stringify(data)}`;
   outbox = outbox.then(() => fetch(`/send?room=${room}&to=${to}&secret=${hostSecret}`,
-    { method: 'POST', body: JSON.stringify(msg) })).catch(console.error);
+    { method: 'POST', body: message })).catch(console.error);
 }
 
 function connect() {
   const events = new EventSource(`/events?room=${room}&secret=${hostSecret}`);
   let inbox = Promise.resolve();   // handle one message at a time
   events.onmessage = e => {
-    const { from, msg } = JSON.parse(e.data);
-    inbox = inbox.then(() => handle(from, msg)).catch(console.error);
+    inbox = inbox.then(() => {
+      const fromEnd = e.data.indexOf('|');
+      const typeEnd = e.data.indexOf('|', fromEnd + 1);
+      const from = e.data.substring(0, fromEnd);
+      const type = e.data.substring(fromEnd + 1, typeEnd < 0 ? e.data.length : typeEnd);
+      const data = typeEnd < 0 ? undefined : JSON.parse(e.data.substring(typeEnd + 1));
+      return handle(from, type, data);
+    }).catch(console.error);
   };
 }
 
@@ -152,30 +159,30 @@ function drop(id) {
 function createPeer(id) {
   drop(id);
   const peer = { pc: new RTCPeerConnection(config) };
-  peer.pc.onicecandidate = e => e.candidate && send(id, { type: 'ice', candidate: e.candidate });
+  peer.pc.onicecandidate = e => e.candidate && send(id, 'ice', e.candidate);
   peers.set(id, peer);
   return peer;
 }
 
-async function handle(from, msg) {
-  if (msg.type === 'join') {
+async function handle(from, type, data) {
+  if (type === 'join') {
     const peer = createPeer(from);
     stream.getTracks().forEach(track => peer.pc.addTrack(track, stream));
     peer.channel = peer.pc.createDataChannel('subtitles');
     peer.channel.onopen = () => peer.channel.send(subtitle);
     await peer.pc.setLocalDescription();
-    send(from, { type: 'description', description: peer.pc.localDescription });
-  } else if (msg.type === 'leave') {
+    send(from, 'rtc', peer.pc.localDescription);
+  } else if (type === 'leave') {
     drop(from);
-  } else if (msg.type === 'description') {
+  } else if (type === 'rtc') {
     const pc = peers.get(from).pc;
-    await pc.setRemoteDescription(msg.description);
-    if (msg.description.type === 'offer') {
+    await pc.setRemoteDescription(data);
+    if (data.type === 'offer') {
       await pc.setLocalDescription();
-      send(from, { type: 'description', description: pc.localDescription });
+      send(from, 'rtc', pc.localDescription);
     }
-  } else if (msg.type === 'ice') {
-    await peers.get(from)?.pc.addIceCandidate(msg.candidate);
+  } else if (type === 'ice') {
+    await peers.get(from)?.pc.addIceCandidate(data);
   }
 }
 

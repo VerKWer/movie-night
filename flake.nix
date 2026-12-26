@@ -57,16 +57,16 @@
             pname = "movie-night";
             version = "0.1.0";
             src = self;
-            nativeBuildInputs = [ pkgs.jdk25_headless pkgs.makeWrapper ];
+            nativeBuildInputs = [ pkgs.jdk27_headless pkgs.makeWrapper ];
 
             buildPhase = ''
-              javac -d classes MovieNight.java
+              bash build.sh
             '';
 
             installPhase = ''
               app=$out/share/movie-night
               mkdir -p $app/ffmpeg $app/mediabunny
-              cp -r classes host.html guest.html $app/
+              cp -r classes host.html guest.html run.sh $app/
               cp -r licenses $app/
               tar -xzf ${ffmpeg} -C $app/ffmpeg --strip-components=3 \
                 package/dist/umd/ffmpeg.js package/dist/umd/814.ffmpeg.js
@@ -87,8 +87,10 @@
               mv $app/mediabunny/mediabunny-dts.min.js $app/mediabunny/mediabunny-dts.js
               mv $app/mediabunny/mediabunny-truehd.min.js $app/mediabunny/mediabunny-truehd.js
               mv $app/mediabunny/mediabunny-aac-encoder.min.js $app/mediabunny/mediabunny-aac-encoder.js
-              makeWrapper ${pkgs.jdk25_headless}/bin/java $out/bin/movie-night \
-                --chdir $app --add-flags "-cp $app/classes MovieNight"
+              makeWrapper ${pkgs.bash}/bin/bash $out/bin/movie-night \
+                --chdir $app \
+                --add-flags "$app/run.sh" \
+                --set JAVA ${pkgs.jdk27_headless}/bin/java
             '';
 
             meta.mainProgram = "movie-night";
@@ -104,6 +106,16 @@
               default = 8000;
               description = "Port the server listens on.";
             };
+            maxRoomCount = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 100;
+              description = "Maximum number of rooms; 0 means unlimited.";
+            };
+            maxGuestCount = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 10;
+              description = "Maximum number of guests per room; 0 means unlimited.";
+            };
             openFirewall = lib.mkEnableOption "access to the server port";
           };
 
@@ -112,8 +124,13 @@
               description = "Movie Night";
               wantedBy = [ "multi-user.target" ];
               after = [ "network.target" ];
+              environment = {
+                MOVIE_NIGHT_PORT = toString cfg.port;
+                MOVIE_NIGHT_MAX_ROOM_COUNT = toString cfg.maxRoomCount;
+                MOVIE_NIGHT_MAX_GUEST_COUNT = toString cfg.maxGuestCount;
+              };
               serviceConfig = {
-                ExecStart = "${lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default} --port ${toString cfg.port}";
+                ExecStart = "${lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default}";
                 DynamicUser = true;
                 Restart = "on-failure";
               };
