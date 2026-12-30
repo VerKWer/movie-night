@@ -9,6 +9,8 @@
   h1 { font-family: Georgia, serif; color: #f2c14e; }
   #screen { position: relative; background: #000; }
   #trackControls { margin-top: 1rem; }
+  #subtitleControls { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1rem; }
+  #subtitleDelay { width: 7rem; }
   video { display: block; width: 100%; aspect-ratio: 16 / 9; }
   #subs { position: absolute; left: 0; right: 0; bottom: 12%; text-align: center; white-space: pre-line; font-size: 1.3rem; text-shadow: 0 0 4px #000, 0 0 4px #000; pointer-events: none; }
   #inviteLink { overflow-wrap: anywhere; }
@@ -40,7 +42,13 @@
   <div id="subs"></div>
 </div>
 <div id="trackControls" aria-label="Audio and subtitle controls" hidden>
-  <label id="subtitleLabel" hidden>Subtitles <select id="subtitleStream" tabindex="-1"></select></label>
+  <div id="subtitleControls">
+    <label id="subtitleLabel" hidden>Subtitles <select id="subtitleStream" tabindex="-1"></select></label>
+    <label id="subtitleDelayLabel" hidden title="Ctrl+Shift+Left/Right: decrease/increase by 100 ms">Delay (seconds)
+      <input id="subtitleDelay" type="number" step="0.1" value="0"
+        aria-keyshortcuts="Control+Shift+ArrowLeft Control+Shift+ArrowRight">
+    </label>
+  </div>
   <input type="file" id="subFile" accept=".vtt,.srt" hidden>
   <label id="audioLabel" hidden>Audio stream <select id="audioStream" tabindex="-1"></select></label>
   <label id="audioTranscodeLabel" hidden>Audio transcoding
@@ -96,6 +104,46 @@ function selectedVideoStream(info) {
 
 function needsAudioTranscode(track) {
   return Boolean(track && !wellSupportedAudioCodecs.has(track.codec));
+}
+
+function parseVttTimestamp(value) {
+  const match = /^(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})$/.exec(value);
+  if (!match) return null;
+  const hours = Number(match[1] ?? 0);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3]);
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + Number(match[4]);
+}
+
+function formatVttTimestamp(value) {
+  const hours = Math.floor(value / 3_600_000);
+  const minutes = Math.floor(value / 60_000) % 60;
+  const seconds = Math.floor(value / 1000) % 60;
+  const milliseconds = value % 1000;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:` +
+    `${String(seconds).padStart(2, '0')}.${String(milliseconds).padStart(3, '0')}`;
+}
+
+function delaySubtitleVtt(vtt, delaySeconds) {
+  if (!vtt || !delaySeconds) return vtt;
+  const delay = Math.round(delaySeconds * 1000);
+  return vtt.split(/\r?\n\r?\n/).map(block => {
+    const lines = block.split(/\r?\n/);
+    if (/^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)/.test(lines[0])) return block;
+    const index = lines.findIndex(line => line.includes('-->'));
+    if (index === -1) return block;
+    const match = lines[index].match(/^(\s*)(\S+)\s+-->\s+(\S+)(.*)$/);
+    if (!match) return block;
+    const start = parseVttTimestamp(match[2]);
+    const end = parseVttTimestamp(match[3]);
+    if (start === null || end === null) return block;
+    if (end + delay <= 0) return null;  // The cue would end before the movie starts.
+    const shiftedStart = Math.max(0, start + delay);
+    const shiftedEnd = Math.max(0, end + delay);
+    lines[index] = `${match[1]}${formatVttTimestamp(shiftedStart)} --> ` +
+      `${formatVttTimestamp(shiftedEnd)}${match[4]}`;
+    return lines.join('\n');
+  }).filter(block => block !== null).join('\n\n');
 }
 
 function waitForEvent(target, name, ...errorNames) {
@@ -199,7 +247,8 @@ async function handle(from, type, data) {
   const SEEK_WINDOW = 120;
   let playbackConfig = null, activePlayback = null;
   let movieStarted = false, setupBusy = false;
-  let subtitleTrack = null, subtitleURL = null;
+  let subtitleTrack = null, subtitleURL = null, subtitleVtt = null;
+  let subtitleDelay = 0;
   let embeddedSubtitles = [], customSubtitles = [], subtitleSelection = '';
   const embeddedSubtitleCache = new Map();
   let nextCustomSubtitleId = 0;
@@ -231,7 +280,7 @@ async function handle(from, type, data) {
     $('start').hidden = $('videoFileLabel').hidden = movieStarted;
     $('start').disabled = busy || movieStarted || !videoFile || video.readyState < 1;
     $('file').disabled = busy || movieStarted;
-    $('subtitleStream').disabled = $('subFile').disabled = busy;
+    $('subtitleStream').disabled = $('subFile').disabled = $('subtitleDelay').disabled = busy;
     $('audioStream').disabled = $('audioTranscode').disabled = busy || noAudio;
   }
 
@@ -246,6 +295,7 @@ async function handle(from, type, data) {
   }
 
   function handleSelectorKeydown(event) {
+    if (event.ctrlKey && event.shiftKey) return;
     const offsets = { ArrowLeft: -5, ArrowRight: 5, ArrowUp: -5, ArrowDown: 5 };
     const offset = offsets[event.key];
     if (offset === undefined) return;
@@ -274,8 +324,12 @@ async function handle(from, type, data) {
     customSubtitles = [];
     embeddedSubtitleCache.clear();
     subtitleSelection = '';
+    subtitleVtt = null;
+    subtitleDelay = 0;
     nextCustomSubtitleId = 0;
     $('subtitleLabel').hidden = true;
+    $('subtitleDelayLabel').hidden = true;
+    $('subtitleDelay').value = '0';
     $('subtitleStream').replaceChildren();
     $('subFile').value = '';
     $('audioLabel').hidden = true;
@@ -386,6 +440,7 @@ async function handle(from, type, data) {
       subtitleSelection = '';
     select.value = subtitleSelection;
     $('subtitleLabel').hidden = false;
+    $('subtitleDelayLabel').hidden = false;
   }
 
   function renderStreamSelectors(media, subtitles) {
@@ -1037,6 +1092,7 @@ async function handle(from, type, data) {
 
   function clearSubtitleTrack() {
     if (subtitleTrack) {
+      subtitleTrack.onload = null;
       subtitleTrack.track.oncuechange = null;
       subtitleTrack.remove();
     }
@@ -1047,20 +1103,58 @@ async function handle(from, type, data) {
     broadcastSubtitle();
   }
 
-  function addSubtitleTrack(vtt) {
+  function rebuildSubtitleTrack() {
     clearSubtitleTrack();
-    if (!vtt) return;
+    if (!subtitleVtt) return;
     const track = document.createElement('track');
+    const vtt = delaySubtitleVtt(subtitleVtt, subtitleDelay);
     subtitleURL = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
     subtitleTrack = track;
     track.src = subtitleURL;
     video.append(track);
     track.track.mode = 'hidden';
-    track.track.oncuechange = () => {
-      subtitle = Array.from(track.track.activeCues, c => c.text.replace(/<[^>]*>/g, '')).join('\n');
+    const updateSubtitle = () => {
+      subtitle = Array.from(track.track.activeCues ?? [],
+        c => c.text.replace(/<[^>]*>/g, '')).join('\n');
       broadcastSubtitle();
     };
+    track.onload = updateSubtitle;
+    track.track.oncuechange = updateSubtitle;
   }
+
+  function addSubtitleTrack(vtt) {
+    // Retain the original cues so delay changes never accumulate.
+    subtitleVtt = vtt;
+    rebuildSubtitleTrack();
+  }
+
+  function setSubtitleDelay(value) {
+    if (!Number.isFinite(value) || !Number.isSafeInteger(Math.round(value * 1000))) {
+      $('subtitleDelay').value = String(subtitleDelay);
+      showToast('Invalid subtitle delay.');
+      return;
+    }
+    subtitleDelay = Math.round(value * 1000) / 1000;
+    $('subtitleDelay').value = String(subtitleDelay);
+    if (movieStarted && subtitleVtt) rebuildSubtitleTrack();
+  }
+
+  $('subtitleDelay').onchange = () => {
+    setSubtitleDelay($('subtitleDelay').valueAsNumber);
+    focusVideo();
+  };
+
+  document.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.altKey || event.metaKey || !event.ctrlKey || !event.shiftKey) return;
+    const tagName = event.target?.tagName;
+    if (event.target?.isContentEditable || tagName === 'INPUT' || tagName === 'TEXTAREA') return;
+    if ($('subtitleDelayLabel').hidden || $('subtitleDelay').disabled) return;
+    const direction = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+    if (!direction) return;
+    event.preventDefault();
+    if (event.repeat) return;  // Avoid repeatedly rebuilding a large VTT while a key is held.
+    setSubtitleDelay(subtitleDelay + direction * 0.1);  // 100 ms
+  });
 
   $('copyInvite').onclick = async () => {
     try {
